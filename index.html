@@ -1,0 +1,392 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, getDoc, addDoc } from 'firebase/firestore';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'yebin-tetris-all-in-one';
+
+// --- Game Constants ---
+const COLS = 10;
+const ROWS = 20;
+const BLOCK_SIZE = 28; 
+const BATTLE_TIME = 180; 
+
+const SHAPES = {
+  'I': [[1, 1, 1, 1]],
+  'L': [[2, 0, 0], [2, 2, 2]],
+  'J': [[0, 0, 3], [3, 3, 3]],
+  'O': [[4, 4], [4, 4]],
+  'Z': [[5, 5, 0], [0, 5, 5]],
+  'S': [[0, 6, 6], [6, 6, 0]],
+  'T': [[0, 7, 0], [7, 7, 7]],
+};
+
+const COLORS = [null, '#FF3131', '#FF31B8', '#31FFFF', '#FFAC31', '#FFFF31', '#3131FF', '#FFD700'];
+
+const App = () => {
+  const [gameState, setGameState] = useState('HOME'); // HOME, LOBBY, PLAYING, RESULT
+  const [gameMode, setGameMode] = useState(null); // 'SINGLE', 'BATTLE'
+  const [user, setUser] = useState(null);
+  const [nickname, setNickname] = useState('');
+  const [roomCode, setRoomCode] = useState('');
+  const [currentRoom, setCurrentRoom] = useState(null);
+  const [score, setScore] = useState(0);
+  const [level, setLevel] = useState(1);
+  const [timeLeft, setTimeLeft] = useState(BATTLE_TIME);
+  const [isDoubleScore, setIsDoubleScore] = useState(false);
+  const [showCards, setShowCards] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [leaderboard, setLeaderboard] = useState([]);
+
+  const canvasRef = useRef(null);
+  const arenaRef = useRef(Array.from({ length: ROWS }, () => Array(COLS).fill(0)));
+  const playerRef = useRef({ pos: { x: 0, y: 0 }, matrix: null });
+  const gameLoopRef = useRef();
+
+  // --- Auth Setup ---
+  useEffect(() => {
+    const initAuth = async () => {
+      await signInAnonymously(auth);
+    };
+    initAuth();
+    onAuthStateChanged(auth, setUser);
+  }, []);
+
+  // --- Global Leaderboard for Single Play ---
+  useEffect(() => {
+    if (!user) return;
+    const q = collection(db, 'artifacts', appId, 'public', 'data', 'single_rank');
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const data = snapshot.docs.map(doc => doc.data());
+      setLeaderboard(data.sort((a, b) => b.score - a.score).slice(0, 5));
+    });
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- Room Listener for Battle ---
+  useEffect(() => {
+    if (gameMode !== 'BATTLE' || !currentRoom?.id || !user) return;
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', currentRoom.id);
+    const unsubscribe = onSnapshot(roomRef, (snapshot) => {
+      if (snapshot.exists()) {
+        const data = snapshot.data();
+        setCurrentRoom(data);
+        if (gameState === 'LOBBY' && data.player1 && data.player2) {
+          setGameState('PLAYING');
+          spawnBlock();
+        }
+        if (data.status === 'FINISHED' && gameState === 'PLAYING') setGameState('RESULT');
+      }
+    });
+    return () => unsubscribe();
+  }, [currentRoom?.id, user, gameState, gameMode]);
+
+  // --- Game Loop Management ---
+  useEffect(() => {
+    if (gameState !== 'PLAYING') return;
+    
+    let lastTime = 0;
+    let tick = 0;
+    const dropInterval = gameMode === 'SINGLE' ? Math.max(100, 1000 - (level - 1) * 100) : 800;
+
+    const loop = (time = 0) => {
+      const dt = time - lastTime;
+      lastTime = time;
+      tick += dt;
+      if (tick > dropInterval) { drop(); tick = 0; }
+      
+      const ctx = canvasRef.current?.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#0a0a1a';
+        ctx.fillRect(0, 0, COLS * BLOCK_SIZE, ROWS * BLOCK_SIZE);
+        arenaRef.current.forEach((row, y) => row.forEach((v, x) => v && drawB(ctx, x, y, v)));
+        playerRef.current.matrix?.forEach((row, y) => row.forEach((v, x) => v && drawB(ctx, x + playerRef.current.pos.x, y + playerRef.current.pos.y, v)));
+      }
+      gameLoopRef.current = requestAnimationFrame(loop);
+    };
+
+    const drawB = (ctx, x, y, c) => {
+      ctx.save();
+      ctx.shadowBlur = c === 7 ? 15 : 5;
+      ctx.shadowColor = COLORS[c];
+      ctx.fillStyle = COLORS[c];
+      ctx.beginPath();
+      ctx.roundRect(x * BLOCK_SIZE + 1, y * BLOCK_SIZE + 1, BLOCK_SIZE - 2, BLOCK_SIZE - 2, 6);
+      ctx.fill();
+      if (c === 7) {
+        ctx.fillStyle = '#000'; ctx.font = '16px serif'; ctx.textAlign = 'center';
+        ctx.fillText('👻', x * BLOCK_SIZE + BLOCK_SIZE/2, y * BLOCK_SIZE + BLOCK_SIZE/2 + 5);
+      }
+      ctx.restore();
+    };
+
+    gameLoopRef.current = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(gameLoopRef.current);
+  }, [gameState, showCards, level, gameMode]);
+
+  // --- Battle Timer ---
+  useEffect(() => {
+    if (gameState !== 'PLAYING' || gameMode !== 'BATTLE') return;
+    const timer = setInterval(() => {
+      setTimeLeft(prev => {
+        if (prev <= 1) { clearInterval(timer); finishGame(); return 0; }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [gameState, gameMode]);
+
+  const finishGame = async () => {
+    if (gameMode === 'BATTLE' && currentRoom?.id) {
+      const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', currentRoom.id);
+      await updateDoc(roomRef, { status: 'FINISHED' });
+    }
+    if (gameMode === 'SINGLE') {
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'single_rank'), {
+        nickname: nickname || '익명', score, level, timestamp: Date.now()
+      });
+    }
+    setGameState('RESULT');
+  };
+
+  const spawnBlock = useCallback(() => {
+    const keys = Object.keys(SHAPES);
+    const type = keys[Math.floor(Math.random() * keys.length)];
+    let matrix = JSON.parse(JSON.stringify(SHAPES[type]));
+    if (Math.random() < 0.2) {
+      const ry = Math.floor(Math.random() * matrix.length);
+      const rx = Math.floor(Math.random() * matrix[ry].length);
+      if (matrix[ry][rx] !== 0) matrix[ry][rx] = 7;
+    }
+    playerRef.current.matrix = matrix;
+    playerRef.current.pos.y = 0;
+    playerRef.current.pos.x = Math.floor(COLS / 2) - Math.floor(playerRef.current.matrix[0].length / 2);
+    if (isCollide(arenaRef.current, playerRef.current)) {
+      finishGame();
+    }
+  }, [gameMode, currentRoom]);
+
+  const drop = () => {
+    if (gameState !== 'PLAYING' || showCards) return;
+    playerRef.current.pos.y++;
+    if (isCollide(arenaRef.current, playerRef.current)) {
+      playerRef.current.pos.y--;
+      playerRef.current.matrix.forEach((row, y) => {
+        row.forEach((v, x) => {
+          if (v !== 0) {
+            const ay = y + playerRef.current.pos.y;
+            const ax = x + playerRef.current.pos.x;
+            if (ay >= 0) arenaRef.current[ay][ax] = v;
+          }
+        });
+      });
+      clearLines();
+      spawnBlock();
+    }
+  };
+
+  const clearLines = () => {
+    let lines = 0;
+    let ghost = false;
+    const arena = arenaRef.current;
+    for (let y = arena.length - 1; y >= 0; --y) {
+      if (arena[y].every(cell => cell !== 0)) {
+        if (arena[y].includes(7)) ghost = true;
+        arena.splice(y, 1);
+        arena.unshift(new Array(COLS).fill(0));
+        lines++; y++;
+      }
+    }
+    if (lines > 0) {
+      const added = lines * 100 * (isDoubleScore ? 2 : 1) * (gameMode === 'SINGLE' ? level : 1);
+      const nextScore = score + added;
+      setScore(nextScore);
+      if (gameMode === 'BATTLE') updateRemoteScore(nextScore);
+      if (gameMode === 'SINGLE') setLevel(Math.floor(nextScore / 1000) + 1);
+      if (ghost) setShowCards(true);
+    }
+  };
+
+  const updateRemoteScore = async (newScore) => {
+    if (!currentRoom?.id) return;
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', currentRoom.id);
+    const isP1 = currentRoom.player1.uid === user.uid;
+    await updateDoc(roomRef, { [isP1 ? 'player1.score' : 'player2.score']: newScore });
+  };
+
+  const isCollide = (arena, player) => {
+    const { matrix, pos } = player;
+    for (let y = 0; y < matrix.length; ++y) {
+      for (let x = 0; x < matrix[y].length; ++x) {
+        if (matrix[y][x] !== 0) {
+          const ay = y + pos.y;
+          const ax = x + pos.x;
+          if (ay >= ROWS || ax < 0 || ax >= COLS || (ay >= 0 && arena[ay][ax] !== 0)) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const move = (dir) => { if (!showCards) { playerRef.current.pos.x += dir; if (isCollide(arenaRef.current, playerRef.current)) playerRef.current.pos.x -= dir; } };
+  const rotate = () => { if (!showCards) { const p = playerRef.current.matrix; playerRef.current.matrix = playerRef.current.matrix[0].map((_, i) => playerRef.current.matrix.map(row => row[i]).reverse()); if (isCollide(arenaRef.current, playerRef.current)) playerRef.current.matrix = p; } };
+
+  // --- Handlers ---
+  const startSingle = () => {
+    if (!nickname) return setErrorMsg('닉네임을 입력해줘!');
+    setGameMode('SINGLE');
+    setScore(0);
+    setLevel(1);
+    arenaRef.current = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+    setGameState('PLAYING');
+    spawnBlock();
+  };
+
+  const createBattle = async () => {
+    if (!nickname) return setErrorMsg('닉네임을 입력해줘!');
+    setGameMode('BATTLE');
+    const code = Math.random().toString(36).substring(2, 8).toUpperCase();
+    const roomData = { id: code, player1: { uid: user.uid, nickname, score: 0 }, player2: null, status: 'WAITING' };
+    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code), roomData);
+    setCurrentRoom(roomData);
+    setGameState('LOBBY');
+  };
+
+  const joinBattle = async () => {
+    if (!nickname || !roomCode) return setErrorMsg('닉네임과 코드를 확인해줘!');
+    const roomRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode.toUpperCase());
+    const snap = await getDoc(roomRef);
+    if (snap.exists() && !snap.data().player2) {
+      setGameMode('BATTLE');
+      await updateDoc(roomRef, { player2: { uid: user.uid, nickname, score: 0 }, status: 'START' });
+      setCurrentRoom(snap.data());
+      setGameState('LOBBY');
+    } else {
+      setErrorMsg('방을 찾을 수 없거나 이미 가득 찼어!');
+    }
+  };
+
+  const opponent = currentRoom ? (currentRoom.player1.uid === user?.uid ? currentRoom.player2 : currentRoom.player1) : null;
+
+  return (
+    <div className="flex flex-col items-center justify-center min-h-screen bg-[#02020a] text-white font-mono p-4 select-none touch-none">
+      
+      {gameState === 'HOME' && (
+        <div className="w-full max-w-sm flex flex-col items-center animate-in fade-in duration-500">
+          <div className="text-6xl mb-4 animate-bounce">👻</div>
+          <h1 className="text-3xl font-black text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-purple-500 mb-8 italic text-center">YEBIN'S TETRIS</h1>
+          
+          <input 
+            className="w-full bg-white/5 border-2 border-white/10 p-4 rounded-2xl mb-6 text-center focus:border-cyan-500 outline-none"
+            placeholder="이름을 입력해줘" value={nickname} onChange={e => setNickname(e.target.value)} maxLength={8}
+          />
+          
+          <div className="grid grid-cols-1 gap-4 w-full">
+            <button onClick={startSingle} className="group relative bg-gradient-to-br from-blue-600 to-blue-800 p-6 rounded-3xl overflow-hidden shadow-xl active:scale-95 transition-all">
+               <div className="relative z-10 flex flex-col items-start">
+                  <span className="text-xs text-blue-300 font-bold uppercase mb-1">Solo Play</span>
+                  <span className="text-2xl font-black italic">혼자하기</span>
+               </div>
+               <div className="absolute right-[-10px] bottom-[-10px] text-6xl opacity-10 font-black group-hover:rotate-12 transition-transform">SINGLE</div>
+            </button>
+
+            <div className="bg-white/5 p-6 rounded-3xl border border-white/10">
+               <span className="text-xs text-purple-400 font-bold uppercase mb-4 block tracking-widest">Multiplayer Battle</span>
+               <button onClick={createBattle} className="w-full bg-purple-600 py-4 rounded-xl font-black mb-3 hover:bg-purple-500 active:scale-95 transition-all">방 만들기</button>
+               <div className="flex gap-2">
+                 <input className="flex-1 bg-black/40 border border-white/10 p-3 rounded-xl text-center uppercase text-sm" placeholder="방 코드" value={roomCode} onChange={e => setRoomCode(e.target.value)} />
+                 <button onClick={joinBattle} className="bg-white text-black px-4 rounded-xl font-black text-xs">참여</button>
+               </div>
+            </div>
+          </div>
+
+          {leaderboard.length > 0 && (
+            <div className="mt-8 w-full bg-white/5 p-4 rounded-2xl border border-white/5">
+              <h3 className="text-[10px] text-center text-gray-500 font-bold uppercase mb-3 tracking-[0.3em]">Single Rank Top 5</h3>
+              {leaderboard.map((r, i) => (
+                <div key={i} className="flex justify-between text-xs py-1 border-b border-white/5">
+                  <span className="text-gray-400">{i+1}. {r.nickname}</span>
+                  <span className="text-cyan-400 font-bold">{r.score.toLocaleString()}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {errorMsg && <p className="mt-4 text-red-500 text-xs">{errorMsg}</p>}
+        </div>
+      )}
+
+      {gameState === 'LOBBY' && (
+        <div className="flex flex-col items-center animate-in zoom-in duration-300">
+          <div className="text-5xl font-black tracking-widest text-white mb-4 bg-white/5 px-10 py-8 rounded-[2rem] border border-white/10">{currentRoom?.id}</div>
+          <p className="text-blue-400 text-xs animate-pulse">친구의 입장을 기다리는 중...</p>
+          <button onClick={() => setGameState('HOME')} className="mt-12 text-gray-600 text-xs underline">나가기</button>
+        </div>
+      )}
+
+      {gameState === 'PLAYING' && (
+        <div className="flex flex-col items-center w-full max-w-md animate-in fade-in duration-500">
+          <div className="flex justify-between w-full mb-4 px-4 items-center">
+            <div className="flex flex-col">
+              <span className="text-[10px] text-cyan-400 font-black uppercase">{gameMode === 'SINGLE' ? 'LEVEL' : 'YOU'}</span>
+              <span className="text-2xl font-black">{gameMode === 'SINGLE' ? level : score.toLocaleString()}</span>
+            </div>
+            {gameMode === 'BATTLE' && (
+              <div className="text-center bg-red-600/20 px-4 py-1 rounded-full border border-red-500/30">
+                <span className="text-xl font-black text-red-500">{Math.floor(timeLeft/60)}:{(timeLeft%60).toString().padStart(2, '0')}</span>
+              </div>
+            )}
+            <div className="flex flex-col text-right">
+              <span className="text-[10px] text-purple-400 font-black uppercase">{gameMode === 'SINGLE' ? 'SCORE' : 'OPPONENT'}</span>
+              <span className="text-2xl font-black">{gameMode === 'SINGLE' ? score.toLocaleString() : opponent?.score?.toLocaleString() || 0}</span>
+            </div>
+          </div>
+
+          <div className="relative p-1 bg-white/5 border border-white/10 rounded-2xl">
+            <canvas ref={canvasRef} width={COLS * BLOCK_SIZE} height={ROWS * BLOCK_SIZE} className="rounded-xl shadow-2xl" />
+            
+            {showCards && (
+              <div className="absolute inset-0 bg-black/95 z-50 flex flex-col items-center justify-center p-6 rounded-xl">
+                <div className="text-yellow-400 text-5xl mb-2">👻</div>
+                <div className="text-[10px] font-bold text-white mb-6 tracking-widest uppercase">Special Power</div>
+                <button onClick={() => { setScore(s => s + 500); if(gameMode==='BATTLE') updateRemoteScore(score+500); setShowCards(false); }} className="w-full bg-blue-600 p-4 rounded-xl mb-3 font-black text-xs">+500 POINT</button>
+                <button onClick={() => { arenaRef.current = Array.from({ length: ROWS }, () => Array(COLS).fill(0)); setShowCards(false); }} className="w-full bg-red-600 p-4 rounded-xl mb-3 font-black text-xs">BOARD CLEAR</button>
+                <button onClick={() => { setIsDoubleScore(true); setTimeout(() => setIsDoubleScore(false), 10000); setShowCards(false); }} className="w-full bg-purple-600 p-4 rounded-xl font-black text-xs">X2 SCORE (10s)</button>
+              </div>
+            )}
+          </div>
+
+          <div className="mt-8 grid grid-cols-3 gap-3 w-full max-w-[320px]">
+            <button onPointerDown={() => move(-1)} className="h-16 bg-white/5 rounded-2xl active:translate-y-1 text-2xl flex items-center justify-center">◀</button>
+            <button onPointerDown={() => rotate()} className="h-16 bg-white/5 rounded-2xl active:translate-y-1 text-2xl flex items-center justify-center">🔄</button>
+            <button onPointerDown={() => move(1)} className="h-16 bg-white/5 rounded-2xl active:translate-y-1 text-2xl flex items-center justify-center">▶</button>
+            <div />
+            <button onPointerDown={() => drop()} className="h-16 bg-white/10 rounded-2xl active:translate-y-1 text-2xl flex items-center justify-center">▼</button>
+            <div />
+          </div>
+        </div>
+      )}
+
+      {gameState === 'RESULT' && (
+        <div className="flex flex-col items-center animate-in zoom-in duration-300">
+          <h2 className="text-6xl font-black mb-1 italic text-white">{gameMode === 'SINGLE' ? 'GAME OVER' : score > (opponent?.score || 0) ? 'VICTORY' : 'DEFEAT'}</h2>
+          <div className="text-2xl font-black text-cyan-400 mb-12">FINAL SCORE: {score.toLocaleString()}</div>
+          
+          <div className="grid grid-cols-1 gap-3 w-64">
+             <button onClick={() => { setGameState('HOME'); setGameMode(null); }} className="bg-white text-black py-4 rounded-2xl font-black text-lg">홈으로 돌아가기</button>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-auto text-[8px] text-white/5 tracking-[2em] py-4 uppercase font-black">
+        YEBIN'S ARCADE SYSTEM
+      </div>
+    </div>
+  );
+};
+
+export default App;
